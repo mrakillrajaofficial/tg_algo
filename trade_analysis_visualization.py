@@ -21,11 +21,17 @@ fig = plt.figure(figsize=(20, 14))
 # ════════════════════════════════════════════════════════════════════
 ax1 = plt.subplot(3, 4, 1)
 result_counts = df['result'].value_counts()
-colors = ['#ff6b6b', '#51cf66', '#ffd93d', '#999999']
-explode = (0.05, 0.05, 0.05, 0.05)
+# Build color palette and explode dynamically to match number of result categories
+base_colors = ['#ff6b6b', '#51cf66', '#ffd93d', '#999999']
+n = len(result_counts)
+if n <= len(base_colors):
+    colors = base_colors[:n]
+else:
+    colors = [base_colors[i % len(base_colors)] for i in range(n)]
+explode = tuple([0.05] * n)
 ax1.pie(result_counts.values, labels=result_counts.index, autopct='%1.1f%%', 
         colors=colors, explode=explode, startangle=90, textprops={'fontsize': 10, 'weight': 'bold'})
-ax1.set_title('Trade Result Distribution\n(259 Total Trades)', fontsize=12, weight='bold')
+ax1.set_title(f'Trade Result Distribution\n({result_counts.sum()} Total Trades)', fontsize=12, weight='bold')
 
 # ════════════════════════════════════════════════════════════════════
 # 2. WIN/LOSS COMPARISON BAR

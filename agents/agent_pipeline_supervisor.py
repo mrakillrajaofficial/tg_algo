@@ -30,6 +30,7 @@ log = logging.getLogger("agent3_supervisor")
 
 # Assets tried in order when the current one is unavailable
 from agents.agent_multi_timeframe import PREFERRED_ASSETS_ORDERED
+from agents.agent_asset_selector import pretty_asset
 
 
 class CircuitBreaker:
@@ -92,12 +93,16 @@ class PipelineSupervisorAgent:
     TRADE_TIMEOUT_S          = 8.0
     MAX_CONSECUTIVE_FAILURES = 5
 
-    def __init__(self, bot, risk_manager, agent1, agent2, asset_selector=None):
+    def __init__(self, bot, risk_manager, agent1, agent2,
+                 asset_selector=None, force_trades: bool = False,
+                 disable_circuit_breaker: bool = False):
         self.bot   = bot
         self.risk  = risk_manager
         self.a1    = agent1
         self.a2    = agent2
         self.asset_selector = asset_selector
+        self.force_trades = bool(force_trades)
+        self.disable_circuit_breaker = bool(disable_circuit_breaker)
         self.cb    = CircuitBreaker(target_win_rate=0.90,
                                     min_trades=5,
                                     cooldown_s=300.0)
@@ -125,23 +130,30 @@ class PipelineSupervisorAgent:
             reason = f"Browser health check error: {e}"
             log.warning(f"[Supervisor] {reason}")
             return False, reason, True
+        from config import settings
 
         # 2. Risk manager not halted?
         status = self.risk.status()
         if status.get("halted"):
-            reason = "Risk manager has halted trading"
-            log.warning(f"[Supervisor] {reason}")
-            return False, reason, False
+            if self.force_trades or getattr(settings, 'TRAINING_MODE', False):
+                log.warning("[Supervisor] Risk manager halted but force/training override active")
+            else:
+                reason = "Risk manager has halted trading"
+                log.warning(f"[Supervisor] {reason}")
+                return False, reason, False
 
         # 3. Circuit breaker?
         stop, reason = self.cb.should_stop()
         if stop:
-            log.warning(f"[Supervisor] Circuit breaker active: {reason}")
-            try:
-                send_telegram(f"[Supervisor] Circuit breaker active: {reason}")
-            except Exception:
-                pass
-            return False, reason, False
+            if self.force_trades or self.disable_circuit_breaker:
+                log.warning(f"[Supervisor] Circuit breaker active but override enabled: {reason}")
+            else:
+                log.warning(f"[Supervisor] Circuit breaker active: {reason}")
+                try:
+                    send_telegram(f"[Supervisor] Circuit breaker active: {reason}")
+                except Exception:
+                    pass
+                return False, reason, False
 
         return True, "", True
 
@@ -175,30 +187,33 @@ class PipelineSupervisorAgent:
 
     # ── Asset Management ─────────────────────────────────────────
 
-    async def ensure_best_asset(self) -> str:
+    async def ensure_best_asset(self, current_asset: Optional[str] = None) -> str:
         """
         Verify the current asset is open, then scan FTT candidates.
-        If a stronger asset is available, switch to it.
+        Asset only changes when bot/selector proposes a switch (no forced timer rotation).
         Returns the asset that is now active.
         """
+        import time
         from config import settings
 
-        current_asset = settings.ASSET
+        current_asset = current_asset or self._current_asset or settings.ASSET
+        current_time = time.time()
+
         current_score = await self._score_asset(current_asset)
         payout = await self._get_payout(current_asset)
         best_asset = current_asset
         best_score = current_score if current_score is not None else 0.0
 
         if payout and payout >= 70:
-            log.info(f"[Supervisor] Current asset {current_asset} payout={payout}%")
+            log.info(f"[Supervisor] Current asset {pretty_asset(current_asset)} payout={payout}%")
             best_score = max(best_score, 0.0)
         else:
-            log.info(f"[Supervisor] Current asset {current_asset} payout={payout}% — scanning alternatives")
+            log.info(f"[Supervisor] Current asset {pretty_asset(current_asset)} payout={payout}% — scanning alternatives")
 
         if self.asset_selector is not None:
             pos_info = self.asset_selector.analyze_position(current_asset)
             if pos_info.get("has_open_position") and not pos_info.get("should_add"):
-                log.info(f"[Supervisor] Current asset {current_asset} has open position and is not suitable for adding")
+                log.info(f"[Supervisor] Current asset {pretty_asset(current_asset)} has open position and is not suitable for adding")
                 best_score = -1.0
 
         # Use asset selector agent to score candidate assets if available
@@ -209,14 +224,24 @@ class PipelineSupervisorAgent:
                 exclude_current=False,
             )
             if selection_asset and selection_score is not None:
-                log.info(f"[Supervisor] Selector proposed {selection_asset} score={selection_score:.2%} | {selection_reason}")
+                log.info(f"[Supervisor] Selector proposed {pretty_asset(selection_asset)} score={selection_score:.2%} | {selection_reason}")
                 selected_payout = await self._get_payout(selection_asset)
-                if selected_payout and selected_payout >= 70 and selection_score >= 0.45:
-                    if abs(selection_score) > abs(best_score) + 0.12:
-                        log.info(f"[Supervisor] Selector prefers {selection_asset} over {best_asset}")
-                        best_asset = selection_asset
-                        best_score = selection_score
+                log.info(f"[Supervisor] Selector payload info: current_payout={payout}% selected_payout={selected_payout}% current_score={best_score:.2%}")
 
+                # Prefer the selector's high-scoring alternative asset when it is stronger
+                # than the current asset, even if the payout data is not available.
+                if selected_payout and selected_payout >= 70 and selection_score > best_score:
+                    log.info(f"[Supervisor] Selector prefers {pretty_asset(selection_asset)} over {pretty_asset(best_asset)}")
+                    best_asset = selection_asset
+                    best_score = selection_score
+                elif selected_payout is None and payout is None and selection_score > best_score:
+                    log.info(f"[Supervisor] No payout data; switching to stronger selector asset {pretty_asset(selection_asset)}")
+                    best_asset = selection_asset
+                    best_score = selection_score
+                elif selected_payout is None and payout is not None and selection_score > best_score + 0.05:
+                    log.info(f"[Supervisor] Selector asset {pretty_asset(selection_asset)} is stronger despite missing payout data")
+                    best_asset = selection_asset
+                    best_score = selection_score
         for asset in PREFERRED_ASSETS_ORDERED:
             if asset == current_asset:
                 continue
@@ -227,19 +252,20 @@ class PipelineSupervisorAgent:
             if not asset_payout or asset_payout < 70:
                 continue
             if abs(score) > abs(best_score) + 0.12:
-                log.info(f"[Supervisor] Found stronger asset {asset} score={score:.3f} payout={asset_payout}%")
+                log.info(f"[Supervisor] Found stronger asset {pretty_asset(asset)} score={score:.3f} payout={asset_payout}%")
                 best_asset = asset
                 best_score = score
 
         if best_asset != current_asset:
-            log.info(f"[Supervisor] Switching to best asset {best_asset} | score={best_score:.3f}")
+            log.info(f"[Supervisor] Switching to best asset {pretty_asset(best_asset)} | score={best_score:.3f}")
             if await self.bot.select_asset(best_asset):
                 self._current_asset = best_asset
                 return best_asset
-            log.warning(f"[Supervisor] Failed to select {best_asset}; keeping {current_asset}")
+            log.warning(f"[Supervisor] Failed to select {pretty_asset(best_asset)}; keeping {pretty_asset(current_asset)}")
 
         self._current_asset = current_asset
         return current_asset
+
 
     async def _score_asset(self, asset: str) -> Optional[float]:
         """Estimate the asset's current FTT momentum from 1m/5m chart patterns."""
@@ -323,19 +349,28 @@ class PipelineSupervisorAgent:
             allow_during_training=getattr(settings, 'TRAINING_MODE', False),
         )
         if not approved:
-            log.info(f"[Supervisor] Risk blocked: {reason}")
-            return False
+            if self.force_trades or getattr(settings, 'TRAINING_MODE', False):
+                log.warning(f"[Supervisor] Risk blocked but override active: {reason}")
+            else:
+                log.info(f"[Supervisor] Risk blocked: {reason}")
+                return False
 
         # Gate 2: Confidence minimum (hard floor)
         if confidence < settings.CONFIDENCE_THRESHOLD:
-            log.info(f"[Supervisor] Confidence {confidence:.2%} < threshold — skip")
-            return False
+            if self.force_trades:
+                log.warning(f"[Supervisor] Confidence {confidence:.2%} < threshold — FORCED")
+            else:
+                log.info(f"[Supervisor] Confidence {confidence:.2%} < threshold — skip")
+                return False
 
         # Gate 3: Circuit breaker
         stop, cb_reason = self.cb.should_stop()
         if stop:
-            log.info(f"[Supervisor] CB skip: {cb_reason}")
-            return False
+            if self.force_trades or self.disable_circuit_breaker:
+                log.warning(f"[Supervisor] CB active but override enabled: {cb_reason}")
+            else:
+                log.info(f"[Supervisor] CB skip: {cb_reason}")
+                return False
 
         # Execute with retries
         for attempt in range(1, self.MAX_TRADE_RETRIES + 1):
@@ -345,12 +380,12 @@ class PipelineSupervisorAgent:
 
                 if mode == "ftt":
                     result = await asyncio.wait_for(
-                        self.bot.place_ftt_trade(signal, settings.FTT_DURATION),
+                        self.bot.place_ftt_trade(signal, settings.FTT_DURATION, asset=self._current_asset),
                         timeout=self.TRADE_TIMEOUT_S,
                     )
                 else:
                     result = await asyncio.wait_for(
-                        self.bot.place_forex_trade(signal),
+                        self.bot.place_forex_trade(signal, asset=self._current_asset),
                         timeout=self.TRADE_TIMEOUT_S,
                     )
 

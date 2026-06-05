@@ -12,6 +12,7 @@ Handles:
 import asyncio
 import logging
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -23,12 +24,43 @@ from models.predictor import Signal
 
 log = logging.getLogger("browser")
 
-# Resolve project paths (settings may not provide BASE_DIR/DATA_DIR)
 ROOT = Path(__file__).resolve().parents[1]
 SESSION_FILE = os.path.join(ROOT, "data", "session.json")
 SCREENSHOT_DIR = os.path.join(settings.LOG_DIR, "screenshots")
 os.makedirs(SCREENSHOT_DIR, exist_ok=True)
 os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
+
+
+def _asset_to_url_slug(asset: Optional[str]) -> str:
+    """Normalize an asset name to a simple URL slug used by the UI."""
+    if not asset:
+        return ""
+    s = str(asset).strip()
+    s = s.replace("/", "-")
+    s = s.replace(" ", "-")
+    return re.sub(r"[^0-9A-Za-z\-]", "", s).lower()
+
+
+def _asset_display_name(asset: Optional[str]) -> str:
+    """Return the user-facing asset name used by the Olymptrade asset search."""
+    if not asset:
+        return ""
+    asset_str = str(asset).strip()
+    has_otc = asset_str.upper().endswith("OTC")
+    cleaned = re.sub(r"[^A-Za-z0-9/]+", "", asset_str).upper()
+
+    if "/" in cleaned:
+        display = cleaned.replace("/", "/")
+    else:
+        if len(cleaned) >= 6:
+            display = f"{cleaned[:3]}/{cleaned[3:6]}"
+        else:
+            display = asset_str
+
+    if has_otc and not display.endswith("OTC"):
+        display = f"{display} OTC"
+
+    return display
 
 
 class OlymtradeBot:
@@ -47,8 +79,6 @@ class OlymtradeBot:
         self._ctx: Optional[BrowserContext] = None
         self._page: Optional[Page] = None
         self._logged_in = False
-
-    # ── Lifecycle ───────────────────────────────────────────────
 
     async def __aenter__(self):
         await self.start()
@@ -74,7 +104,6 @@ class OlymtradeBot:
             self._ctx = await self._browser.new_context(viewport={"width": 1366, "height": 768})
 
         self._page = await self._ctx.new_page()
-        # Stealth
         await self._page.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined})")
 
     async def stop(self):
@@ -105,13 +134,10 @@ class OlymtradeBot:
         except Exception:
             return False
 
-    # ── Authentication ──────────────────────────────────────────
-
     async def login(self) -> bool:
         """Log in with email/password, or fallback to manual Google Sign-In."""
         page = self._page
 
-        # Resilient navigation
         try:
             try:
                 await page.goto("https://olymptrade.com", wait_until="load", timeout=30_000)
@@ -123,7 +149,6 @@ class OlymtradeBot:
             log.error(f"Navigation failed: {e}")
             return False
 
-        # Quick logged-in check
         try:
             if await page.locator(".platform-chart, .trade-panel, .chart-wrapper").count() > 0:
                 log.info("Already logged in (session reused)")
@@ -137,7 +162,6 @@ class OlymtradeBot:
         has_credentials = bool(settings.EMAIL and settings.PASSWORD and "@" in settings.EMAIL)
 
         if has_credentials:
-            # 1) Try to open the sign-in modal using playright click fallbacks
             opened = False
             for selector in [
                 'button[data-test="action-sign-in"]',
@@ -153,7 +177,6 @@ class OlymtradeBot:
                 except Exception:
                     continue
 
-            # 2) Wait for email field to appear (try several selectors)
             email_selectors = ['input[type="email"]', 'input[name="email"]', 'input[placeholder*="email"]', 'input[type="text"]']
             found_email = None
             for sel in email_selectors:
@@ -169,7 +192,6 @@ class OlymtradeBot:
             else:
                 try:
                     await page.fill(found_email, settings.EMAIL, timeout=4000)
-                    # password
                     pass_selectors = ['input[type="password"]', 'input[name="password"]']
                     found_pass = None
                     for ps in pass_selectors:
@@ -182,7 +204,6 @@ class OlymtradeBot:
                     if found_pass:
                         await page.fill(found_pass, settings.PASSWORD, timeout=3000)
                     await self._screenshot("before_login")
-                    # try submit
                     for btn in ['button[type="submit"]', '.login-btn', '.sign-in-btn', 'button:has-text("Sign in")', 'button:has-text("Log in")']:
                         try:
                             await page.click(btn, timeout=3000)
@@ -201,7 +222,6 @@ class OlymtradeBot:
                 except Exception as e:
                     log.warning(f"Auto-login failed: {e}")
 
-        # Manual sign-in fallback (useful for Google OAuth)
         log.info("MANUAL SIGN-IN if required — waiting up to 180s")
         for i in range(180):
             try:
@@ -229,64 +249,121 @@ class OlymtradeBot:
 
     async def select_asset(self, asset: str) -> bool:
         page = self._page
+        log.info(f"[Browser] Switching to asset: {asset}")
         try:
-            # Try to open asset picker
-            for sel in ['[data-test="assets-tabs-add-button"]', '[data-test="asset-selector"]', '.asset-picker', '.asset-search']:
+            for sel in [
+                '[data-test="assets-tabs-add-button"]',
+                '[data-test="asset-selector"]',
+                '.asset-picker',
+                '.asset-search',
+                '.asset-selection-toggle',
+                '.search-assets-button',
+                '.asset-open-button',
+            ]:
                 try:
                     await page.click(sel, timeout=1500)
                     break
                 except Exception:
                     continue
-            await asyncio.sleep(0.6)
-
-            search_queries = [asset, asset.replace('-', ' '), asset.replace('/', ''), asset.upper()]
-            search_selectors = ['input[placeholder*="Search"]', 'input[type="search"]', 'input[aria-label*="Search"]', '.asset-search input']
-            filled = False
-            for q in search_queries:
-                if filled:
-                    break
-                for s in search_selectors:
-                    try:
-                        await page.fill(s, q, timeout=1200)
-                        filled = True
-                        break
-                    except Exception:
-                        continue
             await asyncio.sleep(0.8)
 
-            # Click matching result — try several text variants and container selectors
-            base = asset.split('-')[0]
-            variants = list(dict.fromkeys([
+            display_asset = _asset_display_name(asset)
+            cleaned = re.sub(r'[^A-Za-z0-9]', '', asset).upper()
+            pair = cleaned[:6] if len(cleaned) >= 6 else cleaned
+            slash_pair = f"{pair[:3]}/{pair[3:]}" if len(pair) == 6 else asset
+            space_pair = f"{pair[:3]} {pair[3:]}" if len(pair) == 6 else asset
+
+            search_tokens = [
+                display_asset,
                 asset,
-                asset.replace('-', ' '),
-                asset.replace('-', ''),
                 asset.upper(),
-                base,
-                base.replace('-', ' '),
-                base.upper(),
-            ]))
-
-            candidate_selectors = []
-            for v in variants:
-                candidate_selectors.extend([
-                    f'text="{v}"',
-                    f'.assets-list-item:has-text("{v}")',
-                    f'.asset-item:has-text("{v}")',
-                    f'li:has-text("{v}")',
-                ])
-
-
-            for t in candidate_selectors:
+                asset.replace('-', ' '),
+                asset.replace('/', ' '),
+                asset.replace('-', ''),
+                asset.replace('/', ''),
+                asset.replace('-', '/'),
+                asset.replace('-', '/ '),
+                asset.replace('/', '-'),
+                slash_pair,
+                f"{slash_pair} OTC",
+                f"{slash_pair}-OTC",
+                f"{space_pair} OTC",
+                f"{space_pair}-OTC",
+                pair,
+            ]
+            search_queries = [q for q in dict.fromkeys([q for q in search_tokens if q])]
+            search_selectors = [
+                'input[placeholder*="Search"]',
+                'input[type="search"]',
+                'input[aria-label*="Search"]',
+                '.asset-search input',
+                '.search-input input',
+                '.asset-search-field input',
+                '.search-field input',
+            ]
+            search_input = None
+            for s in search_selectors:
                 try:
-                    await page.click(t, timeout=1200)
-                    await asyncio.sleep(0.6)
-                    return True
+                    locator = page.locator(s)
+                    if await locator.count() > 0 and await locator.first.is_visible():
+                        search_input = locator.first
+                        break
                 except Exception:
                     continue
 
-            # JS/localStorage fallback: set the platform's selection key and attempt an in-page click
+            if search_input:
+                for q in [display_asset] + search_queries:
+                    try:
+                        await search_input.fill(q, timeout=1200)
+                        await search_input.press('Enter')
+                        await asyncio.sleep(0.6)
+                        if await search_input.input_value() == q:
+                            break
+                    except Exception:
+                        continue
+            else:
+                log.warning('[Browser] Asset search input not found')
+
+            await asyncio.sleep(0.8)
+
+            variants = list(dict.fromkeys([
+                display_asset,
+                asset,
+                asset.upper(),
+                asset.replace('-', ' '),
+                asset.replace('/', ' '),
+                asset.replace('-', ''),
+                asset.replace('/', ''),
+                slash_pair,
+                f"{slash_pair} OTC",
+                f"{slash_pair}-OTC",
+                space_pair,
+                f"{space_pair} OTC",
+                pair,
+            ]))
+
+            for v in variants:
+                for selector in [
+                    f'button:has-text("{v}")',
+                    f'a:has-text("{v}")',
+                    f'.assets-list-item:has-text("{v}")',
+                    f'.asset-item:has-text("{v}")',
+                    f'.asset-row:has-text("{v}")',
+                    f'.search-result-item:has-text("{v}")',
+                    f'li:has-text("{v}")',
+                    f'span:has-text("{v}")',
+                ]:
+                    try:
+                        locator = page.locator(selector)
+                        if await locator.count() > 0:
+                            await locator.first.click(timeout=1200)
+                            await asyncio.sleep(0.6)
+                            log.info(f"[Browser] ✓ Asset {asset} selected via text match")
+                            return True
+                    except Exception:
+                        continue
+
             try:
-                # Write selection to localStorage (some platforms observe this key)
                 try:
                     await page.evaluate("(asset) => {"
                                         "try{ localStorage.setItem('SELECTED_AGGREGATE', JSON.stringify({mechanic:'ftt', assetId: asset})); }catch(e){};"
@@ -296,37 +373,51 @@ class OlymtradeBot:
                 except Exception:
                     pass
 
-                # Try an in-page DOM search + click (more aggressive than Playwright selectors)
                 clicked = await page.evaluate("(asset) => {\n"
-                                             "function norm(s){return s?String(s).trim().toUpperCase():'';}\n"
-                                             "const target = asset.toUpperCase();\n"
-                                             "const nodes = Array.from(document.querySelectorAll('button, a, li, div, span'))\n"
-                                             "  .filter(n => n.innerText && n.innerText.toUpperCase().includes(target));\n"
-                                             "if(nodes.length){ nodes[0].click(); return true; }\n"
-                                             "const byAttr = document.querySelector(`[data-asset-id='${asset}'], [data-asset-id='${asset.replace(/-/g,'')}']`);\n"
+                                             "const normalize = (s) => s ? String(s).toUpperCase().replace(/[-/ ]+/g,' ').trim() : '';\n"
+                                             "const target = normalize(asset);\n"
+                                             "const candidates = [asset, asset.replace(/-/g,' '), asset.replace(/\\//g,' '), asset.replace(/[-/ ]+/g,''), target, target.replace(/ /g,'')];\n"
+                                             "const nodes = Array.from(document.querySelectorAll('button, a, li, div, span'));\n"
+                                             "for(const node of nodes){ if(node.innerText && candidates.some(t => normalize(node.innerText).includes(normalize(t)))){ node.click(); return true; }}\n"
+                                             "const byAttr = document.querySelector(`[data-asset-id='${asset}'], [data-asset-id='${asset.replace(/-/g,'')}'], [data-asset-id='${asset.replace(/\\//g,'')}'], [data-asset-id='${asset.replace(/[-/ ]+/g,'')}']`);\n"
                                              "if(byAttr){ byAttr.click(); return true; }\n"
                                              "return false;\n"
                                              "}", asset)
                 if clicked:
                     await asyncio.sleep(0.6)
+                    log.info(f"[Browser] ✓ Asset {asset} selected via DOM evaluation")
                     return True
             except Exception:
                 pass
 
-            # fallback: click first asset item
             try:
-                await page.click('.assets-list-item, .asset-item', timeout=1200)
+                await page.click('.assets-list-item, .asset-item, .asset-row, .search-result-item', timeout=1200)
                 await asyncio.sleep(0.6)
+                log.info(f"[Browser] ✓ Asset {asset} selected via fallback click")
                 return True
             except Exception:
                 pass
 
-            return False
+            log.warning(f"[Browser] ✗ Could not select asset {asset} — all methods failed")
         except Exception as e:
             log.warning(f"Asset selection failed: {e}")
             return False
 
-    # ── Trade helpers ───────────────────────────────────────────
+    async def _verify_chart_loaded(self, asset: str) -> bool:
+        page = self._page
+        if not page:
+            return False
+        try:
+            display_asset = _asset_display_name(asset)
+            result = await page.evaluate("(asset, displayAsset) => {\n"
+                                         "const normalize = (s) => s ? String(s).toUpperCase().replace(/[-/ ]+/g,' ').trim() : '';\n"
+                                         "const target = normalize(displayAsset || asset);\n"
+                                         "const nodes = Array.from(document.querySelectorAll('span, div, button, a, h1, h2, h3, p, strong'));\n"
+                                         "return nodes.some(node => node.innerText && normalize(node.innerText).includes(target));\n"
+                                         "}", asset, display_asset)
+            return bool(result)
+        except Exception:
+            return False
 
     async def set_amount(self, amount: float):
         page = self._page
@@ -339,7 +430,7 @@ class OlymtradeBot:
                 continue
         log.warning("Could not set trade amount")
 
-    async def place_ftt_trade(self, signal: Signal, duration_seconds: int) -> bool:
+    async def place_ftt_trade(self, signal: Signal, duration_seconds: int, asset: str = None) -> bool:
         page = self._page
         try:
             await self._switch_trade_mode('ftt')
@@ -347,23 +438,30 @@ class OlymtradeBot:
             await self.set_amount(settings.TRADE_AMOUNT)
             await self._screenshot(f"ftt_before_{signal.value.lower()}")
             if signal == Signal.BUY:
-                await page.locator('button[data-test="deal-button-up"], button:has-text("Up")').first.click(timeout=5000)
-                log.info(f"FTT UP placed | {duration_seconds}s")
+                buy_btn = page.locator('button[data-test="deal-button-up"]')
+                if await buy_btn.count() > 0:
+                    await buy_btn.first.click(timeout=5000)
+                else:
+                    await page.locator('button:has-text("Up")').first.click(timeout=5000)
+                log.info(f"[Trade] FTT UP placed | {duration_seconds}s | Asset: {asset}")
             else:
-                await page.locator('button[data-test="deal-button-down"], button:has-text("Down")').first.click(timeout=5000)
-                log.info(f"FTT DOWN placed | {duration_seconds}s")
+                sell_btn = page.locator('button[data-test="deal-button-down"]')
+                if await sell_btn.count() > 0:
+                    await sell_btn.first.click(timeout=5000)
+                else:
+                    await page.locator('button:has-text("Down")').first.click(timeout=5000)
+                log.info(f"[Trade] FTT DOWN placed | {duration_seconds}s | Asset: {asset}")
             await asyncio.sleep(1)
             await self._screenshot(f"ftt_after_{signal.value.lower()}")
             return True
         except Exception as e:
-            log.error(f"FTT trade failed: {e}")
+            log.error(f"[Trade] FTT trade failed: {e}")
             await self._screenshot('ftt_error')
             return False
 
     async def _set_ftt_duration(self, seconds: int):
         page = self._page
         labels = self._ftt_duration_labels(seconds)
-        # try picker buttons
         for label in labels:
             try:
                 await page.click(f'button:has-text("{label}")', timeout=1200)
@@ -384,7 +482,7 @@ class OlymtradeBot:
             labels = ["1 min", "1m", "60 sec", "60s"] + labels
         return list(dict.fromkeys(labels))
 
-    async def place_forex_trade(self, signal: Signal) -> bool:
+    async def place_forex_trade(self, signal: Signal, asset: str = None) -> bool:
         page = self._page
         try:
             await self._switch_trade_mode('forex')
@@ -392,11 +490,12 @@ class OlymtradeBot:
             await self._screenshot(f'forex_before_{signal.value.lower()}')
             if signal == Signal.BUY:
                 await page.locator('button[data-test="buy-btn"], button:has-text("Buy")').first.click(timeout=5000)
+                log.info(f"[Trade] Forex BUY placed | Asset: {asset}")
             else:
                 await page.locator('button[data-test="sell-btn"], button:has-text("Sell")').first.click(timeout=5000)
+                log.info(f"[Trade] Forex SELL placed | Asset: {asset}")
             await asyncio.sleep(0.8)
             await self._screenshot(f'forex_after_{signal.value.lower()}')
-            # confirm dialog
             try:
                 if await page.locator('button:has-text("Confirm"), .confirm-btn').count() > 0:
                     await page.locator('button:has-text("Confirm"), .confirm-btn').first.click()
@@ -404,7 +503,7 @@ class OlymtradeBot:
                 pass
             return True
         except Exception as e:
-            log.error(f"Forex trade failed: {e}")
+            log.error(f"[Trade] Forex trade failed: {e}")
             await self._screenshot('forex_error')
             return False
 
@@ -413,7 +512,6 @@ class OlymtradeBot:
         try:
             sl = page.locator('input[data-test="stop-loss"], .stop-loss-input')
             if await sl.count() > 0:
-                # best-effort: leave empty or set small value
                 await sl.first.fill(str(settings.STOP_LOSS_PCT))
         except Exception:
             pass
@@ -433,8 +531,6 @@ class OlymtradeBot:
         except Exception:
             pass
 
-    # ── Utilities ──────────────────────────────────────────────
-
     async def _screenshot(self, label: str):
         try:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -444,16 +540,9 @@ class OlymtradeBot:
         except Exception:
             pass
 
-    # ── Close / Cancel helpers (best-effort, UI-driven) ─────────────
     async def close_active_position(self, signal: Signal, entry_price: float) -> bool:
-        """Attempt to close the most-recent active position matching the direction.
-        This is a best-effort UI action: it tries several selectors commonly
-        present in trading platforms. Returns True if a close action was performed.
-        """
         page = self._page
         try:
-            # try positions panel close buttons
-            # look for rows containing direction and price, then click close
             rows = ['.position-row', '.open-position', '.deal-row']
             for r in rows:
                 try:
@@ -462,7 +551,6 @@ class OlymtradeBot:
                         try:
                             txt = await n.inner_text()
                             if (signal.value in txt or signal.name in txt) and str(entry_price)[:6] in txt:
-                                # find close button inside this row
                                 try:
                                     btn = n.locator('button:has-text("Close"), button.close-btn')
                                     if await btn.count() > 0:
@@ -477,7 +565,6 @@ class OlymtradeBot:
                 except Exception:
                     continue
 
-            # generic close button fallback
             for sel in ['button:has-text("Close"), .close-position, .close-deal, button.close']:
                 try:
                     await page.click(sel, timeout=1200)
@@ -507,3 +594,29 @@ class OlymtradeBot:
         except Exception:
             pass
         return None
+
+    async def get_asset_payout(self, asset: str) -> Optional[int]:
+        """Read the current payout percentage for the selected asset from the platform UI."""
+        if not self._page:
+            return None
+
+        try:
+            display_asset = _asset_display_name(asset)
+            await self._verify_chart_loaded(asset)
+            payload = await self._page.evaluate(r'''(displayAsset) => {
+                const normalize = (value) => value ? String(value).replace(/[\n\t\r]+/g,' ').trim() : '';
+                const nodes = Array.from(document.querySelectorAll('span, div, button, a, p, strong'));
+                for (const node of nodes) {
+                    const text = normalize(node.innerText);
+                    const match = text.match(/(\d{2,3})\s*%/);
+                    if (match) {
+                        return match[1];
+                    }
+                }
+                return null;
+            }''', display_asset)
+            if payload is None:
+                return None
+            return int(payload)
+        except Exception:
+            return None

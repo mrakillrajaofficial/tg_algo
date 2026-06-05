@@ -32,8 +32,8 @@ class TradeRecord:
     signal:     str
     confidence: float
     amount:     float
-    result:     str          # PENDING | WIN | LOSS | FAILED
-    pnl:        float
+    result:     str = "PENDING"  # PENDING | WIN | LOSS | FAILED
+    pnl:        float = 0.0
     state_key:  str = ""     # set by multi-agent orchestrator
 
 

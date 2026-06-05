@@ -3,7 +3,8 @@ agents/agent_asset_selector.py — Asset Selection & Position Analysis Agent
 
 Purpose:
   • Scans all preferred assets for best trading opportunities
-  • Scores assets based on: momentum, volatility, trend, profitability
+  • ✓ NEW: Scores assets primarily on HISTORICAL WIN RATE from trade journal
+  • Secondary scoring: momentum, volatility, trend, profitability
   • Analyzes open positions to avoid duplicate entries
   • Returns top-ranked asset + entry confidence + opportunity score
   • Prevents time-wasting on low-probability setups
@@ -19,10 +20,48 @@ Integration:
 
 import logging
 import numpy as np
+import re
+import os
+import csv
 from typing import Dict, List, Optional, Tuple
 from data.fetcher import fetch_candles
 
 log = logging.getLogger("asset_selector")
+
+
+def pretty_asset(asset: Optional[str]) -> str:
+    """Return a display-friendly asset string with a slash between base/quote and a spaced OTC suffix.
+
+    Examples:
+      'USDCAD-OTC' -> 'USD/CAD OTC'
+      'EURUSD' -> 'EUR/USD'
+      'BTCUSD' -> 'BTC/USD'
+      'EUR/USD OTC' -> 'EUR/USD OTC' (unchanged)
+    """
+    if not asset:
+        return ""
+    a = str(asset).strip()
+    # Preserve if already contains a slash
+    if "/" in a:
+        # normalize OTC spacing
+        a = a.replace("-OTC", " OTC").replace("OTC", "OTC")
+        return a
+    # Detect OTC suffix
+    has_otc = False
+    if a.upper().endswith("-OTC") or a.upper().endswith(" OTC") or a.upper().endswith("OTC"):
+        has_otc = True
+    # Remove non-letters/digits
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", a)
+    # If cleaned looks like pair (6 chars), split into 3/3
+    base = cleaned[:3]
+    quote = cleaned[3:6] if len(cleaned) >= 6 else cleaned[3:]
+    if not base or not quote:
+        display = a
+    else:
+        display = f"{base.upper()}/{quote.upper()}"
+    if has_otc:
+        display = f"{display} OTC"
+    return display
 
 # Preferred assets in order of priority
 PREFERRED_ASSETS = [
@@ -33,16 +72,71 @@ PREFERRED_ASSETS = [
 ]
 
 
+def _load_win_rates_from_journal() -> Dict[str, Dict]:
+    """
+    ✓ NEW: Load historical win rates from trade journal CSV.
+    
+    Returns:
+        Dict[asset] = {"wins": N, "losses": M, "total": K, "win_rate": %}
+    """
+    trade_history = {}
+    journal_path = os.path.join(os.path.dirname(__file__), "..", "logs", "trade_journal.csv")
+    
+    if not os.path.exists(journal_path):
+        log.debug(f"[AssetSelector] Trade journal not found at {journal_path}")
+        return trade_history
+    
+    try:
+        with open(journal_path, "r") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                asset = row.get("asset", "").strip()
+                result = row.get("result", "").strip().upper()
+                
+                if not asset or result not in ("WIN", "LOSS", "PENDING"):
+                    continue
+                
+                if result == "PENDING":
+                    continue  # Don't count pending trades
+                
+                if asset not in trade_history:
+                    trade_history[asset] = {"wins": 0, "losses": 0, "total": 0}
+                
+                if result == "WIN":
+                    trade_history[asset]["wins"] += 1
+                else:
+                    trade_history[asset]["losses"] += 1
+                trade_history[asset]["total"] += 1
+        
+        # Calculate win rates
+        for asset in trade_history:
+            hist = trade_history[asset]
+            if hist["total"] > 0:
+                hist["win_rate"] = hist["wins"] / hist["total"]
+            else:
+                hist["win_rate"] = 0.0
+        
+        log.info(f"[AssetSelector] Loaded win rates for {len(trade_history)} assets")
+        for asset, stats in sorted(trade_history.items(), key=lambda x: x[1]["win_rate"], reverse=True):
+            log.info(f"  {asset}: {stats['win_rate']:.1%} ({stats['wins']}/{stats['total']})")
+        
+        return trade_history
+    except Exception as e:
+        log.warning(f"[AssetSelector] Error loading trade journal: {e}")
+        return trade_history
+
+
 class AssetSelectorAgent:
     """
-    ✓ NEW: Intelligent asset selection and position analysis
+    ✓ UPDATED: Intelligent asset selection prioritizing historical profitability
     
     Scores assets based on:
-    1. Momentum (recent price movement)
-    2. Trend strength (MA alignment)
-    3. Volatility (ATR levels)
-    4. Position profitability (avoid duplicate entries)
-    5. Historical win rate for this asset
+    1. Historical win rate (PRIMARY: 40% weight) — from actual trades
+    2. Momentum (recent price movement) — 15% weight
+    3. Trend strength (MA alignment) — 15% weight
+    4. Volatility (ATR levels) — 15% weight
+    5. Position risk (support/resistance) — 10% weight
+    6. Trade count confidence — 5% weight
     """
     
     def __init__(self, trade_history: Dict = None):
@@ -51,9 +145,17 @@ class AssetSelectorAgent:
         
         Args:
             trade_history: Dict mapping asset → {"wins": N, "losses": M, "total": K}
+                          If None, loads from trade_journal.csv
         """
-        self.trade_history = trade_history or {}
+        # Load from journal if not provided
+        if trade_history is None:
+            self.trade_history = _load_win_rates_from_journal()
+        else:
+            self.trade_history = trade_history
+        
         self._cache = {}  # Cache M1 candles for quick access
+        self._rotation_index = 0  # Round-robin index for top candidate rotation
+
     
     def select_best_asset(self, 
                          available_assets: List[str] = None,
@@ -94,76 +196,98 @@ class AssetSelectorAgent:
         if not scores:
             return current_asset or assets[0], 0.0, "All assets filtered or errored"
         
-        best_asset = max(scores, key=scores.get)
+        ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        top_candidates = [asset for asset, _ in ranked[:3] if scores.get(asset, 0.0) > 0.0]
+        
+        if len(top_candidates) <= 1:
+            best_asset = ranked[0][0]
+        else:
+            chosen_index = self._rotation_index % len(top_candidates)
+            best_asset = top_candidates[chosen_index]
+            self._rotation_index += 1
+            pretty_candidates = [pretty_asset(a) for a in top_candidates]
+            log.info(f"[AssetSelector] Rotating among top assets: {pretty_candidates} -> {pretty_asset(best_asset)}")
+        
         best_score = scores[best_asset]
         best_reason = reasons[best_asset]
         
-        log.info(f"[AssetSelector] Best asset: {best_asset} (score={best_score:.2%}) | {best_reason}")
+        log.info(f"[AssetSelector] Best asset: {pretty_asset(best_asset)} (score={best_score:.2%}) | {best_reason}")
         return best_asset, best_score, best_reason
     
     def _score_asset(self, asset: str) -> Tuple[float, str]:
         """
         Score a single asset (0.0-1.0) based on:
-        1. Momentum (price movement last 5-10 candles)
-        2. Trend (MA9 vs MA21 alignment)
-        3. Volatility (ATR-based risk/reward)
-        4. Historical win rate
-        5. Current position status
+        1. Historical win rate (PRIMARY: 0.0-0.40) — from actual trades
+        2. Momentum (0.0-0.15)
+        3. Trend (0.0-0.15)
+        4. Volatility (0.0-0.15)
+        5. Position risk (0.0-0.10)
+        6. Trade count confidence (0.0-0.05)
         
         Returns: (score, explanation)
+        
+        ✓ KEY FIX: Assets with proven win rates are HEAVILY PRIORITIZED
         """
         try:
+            # 1. HISTORICAL WIN RATE SCORE (0.0-0.40) ← PRIMARY FACTOR
+            historical_score = self._calculate_historical_win_rate(asset)
+            
             # Fetch M1 candles (last 50 for analysis)
             df = fetch_candles(asset, "M1", n=50)
             if df is None or df.empty or len(df) < 20:
-                return 0.0, f"Insufficient data ({len(df) if df is not None else 0} candles)"
+                # No technical data: rely on historical score
+                reason = (f"Insufficient data — using historical score only")
+                return min(0.95, historical_score), reason
             
             closes = df["close"].values
             highs = df["high"].values
             lows = df["low"].values
             opens = df["open"].values
             
-            # 1. MOMENTUM SCORE (0.0-0.3)
+            # 2. MOMENTUM SCORE (0.0-0.15)
             momentum_score = self._calculate_momentum(closes)
             
-            # 2. TREND SCORE (0.0-0.2)
+            # 3. TREND SCORE (0.0-0.15)
             trend_score = self._calculate_trend_strength(closes)
             
-            # 3. VOLATILITY SCORE (0.0-0.2)
+            # 4. VOLATILITY SCORE (0.0-0.15)
             volatility_score = self._calculate_volatility_score(highs, lows)
             
-            # 4. POSITION RISK SCORE (0.0-0.15)
+            # 5. POSITION RISK SCORE (0.0-0.10)
             position_score = self._evaluate_position_risk(closes, opens)
             
-            # 5. HISTORICAL SCORE (0.0-0.15)
-            historical_score = self._calculate_historical_win_rate(asset)
+            # 6. TRADE COUNT CONFIDENCE (0.0-0.05)
+            trade_count_score = self._calculate_trade_count_bonus(asset)
             
-            total_score = (momentum_score + trend_score + volatility_score + 
-                          position_score + historical_score)
+            # Total: 0.40 + 0.15 + 0.15 + 0.15 + 0.10 + 0.05 = 1.0
+            total_score = (historical_score + momentum_score + trend_score + 
+                          volatility_score + position_score + trade_count_score)
             
             # Normalize to 0.0-1.0
-            normalized_score = min(1.0, total_score)
+            normalized_score = min(0.99, total_score)
             
-            reason = (f"Momentum={momentum_score:.2f} Trend={trend_score:.2f} "
-                     f"Vol={volatility_score:.2f} Pos={position_score:.2f} Hist={historical_score:.2f}")
+            reason = (f"History={historical_score:.2f} Mom={momentum_score:.2f} "
+                     f"Trend={trend_score:.2f} Vol={volatility_score:.2f} "
+                     f"Pos={position_score:.2f} Count={trade_count_score:.2f}")
             
             return normalized_score, reason
             
         except Exception as e:
             log.error(f"[AssetSelector] Scoring error for {asset}: {e}")
             return 0.0, f"Scoring error: {str(e)[:50]}"
+
     
     def _calculate_momentum(self, closes: np.ndarray) -> float:
         """
         Momentum score: How much has price moved recently?
-        - High positive momentum: +0.3
-        - High negative momentum: +0.2 (sell opportunity)
-        - Flat: +0.1
+        - High positive momentum: +0.15
+        - High negative momentum: +0.12 (sell opportunity)
+        - Flat: +0.06
         
-        Range: 0.0-0.3
+        Range: 0.0-0.15
         """
         if len(closes) < 5:
-            return 0.1
+            return 0.06
         
         recent = closes[-5:]
         atr = np.mean([abs(closes[i] - closes[i-1]) for i in range(1, len(closes))])
@@ -179,21 +303,22 @@ class AssetSelectorAgent:
         momentum_magnitude = min(1.0, momentum_magnitude)  # Cap at 1.0
         
         # Score: Higher volatility + strong direction = higher score
-        score = momentum_magnitude * 0.3
+        score = momentum_magnitude * 0.15
         
-        return min(0.3, score)
+        return min(0.15, score)
+
     
     def _calculate_trend_strength(self, closes: np.ndarray) -> float:
         """
         Trend strength: Is price aligned with long-term trend?
-        - Strong uptrend: +0.2
-        - Strong downtrend: +0.15 (sell opportunity)
-        - Choppy/unclear: +0.05
+        - Strong uptrend: +0.15
+        - Strong downtrend: +0.12 (sell opportunity)
+        - Choppy/unclear: +0.04
         
-        Range: 0.0-0.2
+        Range: 0.0-0.15
         """
         if len(closes) < 21:
-            return 0.05
+            return 0.04
         
         # Simple moving averages
         ma9 = np.mean(closes[-9:])
@@ -207,34 +332,35 @@ class AssetSelectorAgent:
         # Trend alignment
         if ma9 > ma21:  # Uptrend
             if current > ma9:  # Price above both
-                trend_strength = 0.2
-            elif current > ma21:
                 trend_strength = 0.15
+            elif current > ma21:
+                trend_strength = 0.11
             else:
-                trend_strength = 0.08
+                trend_strength = 0.06
         elif ma9 < ma21:  # Downtrend
             if current < ma9:  # Price below both
-                trend_strength = 0.15  # Sell opportunity
+                trend_strength = 0.12  # Sell opportunity
             elif current < ma21:
-                trend_strength = 0.12
+                trend_strength = 0.09
             else:
-                trend_strength = 0.08
+                trend_strength = 0.06
         else:  # No clear trend
-            trend_strength = 0.05
+            trend_strength = 0.04
         
         return trend_strength
+
     
     def _calculate_volatility_score(self, highs: np.ndarray, lows: np.ndarray) -> float:
         """
         Volatility score: Is volatility at good trading level?
-        - Medium-high vol (good for FTT): +0.2
-        - Too low (choppy): +0.08
-        - Too high (risky): +0.12
+        - Medium-high vol (good for FTT): +0.15
+        - Too low (choppy): +0.06
+        - Too high (risky): +0.09
         
-        Range: 0.0-0.2
+        Range: 0.0-0.15
         """
         if len(highs) < 14:
-            return 0.1
+            return 0.07
         
         # ATR calculation
         atr = np.mean([highs[i] - lows[i] for i in range(len(highs))])
@@ -245,13 +371,13 @@ class AssetSelectorAgent:
         
         # Optimal range: 0.3%-1.0% ATR
         if 0.003 <= atr_pct <= 0.010:
-            vol_score = 0.2
+            vol_score = 0.15
         elif 0.001 <= atr_pct < 0.003 or 0.010 < atr_pct <= 0.020:
-            vol_score = 0.12
+            vol_score = 0.09
         elif atr_pct > 0.020:
-            vol_score = 0.08  # Too risky
+            vol_score = 0.06  # Too risky
         else:
-            vol_score = 0.05  # Too low
+            vol_score = 0.04  # Too low
         
         return vol_score
     
@@ -288,31 +414,55 @@ class AssetSelectorAgent:
     def _calculate_historical_win_rate(self, asset: str) -> float:
         """
         Historical performance bonus.
-        - Win rate > 55%: +0.15
-        - Win rate 50-55%: +0.08
-        - Win rate < 50%: +0.02
+        - Win rate > 60%: +0.40
+        - Win rate 55-60%: +0.32
+        - Win rate 50-55%: +0.24
+        - Win rate 45-50%: +0.16
+        - Win rate < 45%: +0.08
+        - Unknown asset: +0.15
         
-        Range: 0.0-0.15
+        Range: 0.0-0.40
         """
         if asset not in self.trade_history:
-            return 0.05  # Unknown asset, neutral bonus
-        
+            return 0.15  # Unknown asset still gets a mild boost
+
         history = self.trade_history[asset]
         total = history.get("total", 0)
-        
         if total == 0:
-            return 0.05
-        
+            return 0.15
+
         wins = history.get("wins", 0)
         win_rate = wins / total
-        
-        if win_rate > 0.55:
-            return 0.15
+
+        if win_rate > 0.60:
+            return 0.40
+        elif win_rate >= 0.55:
+            return 0.32
         elif win_rate >= 0.50:
-            return 0.08
+            return 0.24
+        elif win_rate >= 0.45:
+            return 0.16
         else:
-            return 0.02
-    
+            return 0.08
+
+    def _calculate_trade_count_bonus(self, asset: str) -> float:
+        """
+        Reward assets with enough historical trades to make the win rate meaningful.
+        - 20+ trades: +0.05
+        - 10-19 trades: +0.03
+        - 5-9 trades: +0.01
+        - <5 trades: +0.00
+        """
+        history = self.trade_history.get(asset, {})
+        total = history.get("total", 0)
+        if total >= 20:
+            return 0.05
+        if total >= 10:
+            return 0.03
+        if total >= 5:
+            return 0.01
+        return 0.00
+
     def analyze_position(self, asset: str) -> Dict:
         """
         Analyze current position status for an asset.
@@ -362,7 +512,7 @@ class AssetSelectorAgent:
                 "position_risk": "UNKNOWN",
                 "should_add": False,
             }
-    
+
     def update_trade_history(self, asset: str, result: str):
         """
         Update historical win/loss tracking for an asset.

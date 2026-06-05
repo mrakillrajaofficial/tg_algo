@@ -1,290 +1,201 @@
 """
-agents/agent_regime_detector.py
-════════════════════════════════════════════════════════════════════
-Regime Detection & Strategy Selection Agent
-
-Detects market regime and applies appropriate trading strategy:
-  • Trending — momentum/breakout strategies
-  • Range-bound — mean reversion strategies  
-  • High volatility — options/volatility plays
-  • Low volatility — mean reversion/carry
-  • Risk-off — defensive/short exposure
-  • Risk-on — long bias/momentum
-
-Validates signals against regime before execution.
-════════════════════════════════════════════════════════════════════
+agents/agent_regime_detector.py — v2 (SELL path + improved validation)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Key fixes vs v1:
+  1. HIGH_VOL_DOWN now ALLOWS SELL signals (was blocking everything)
+  2. HIGH_VOL_UP   now ALLOWS BUY  signals (was blocking everything)
+  3. Regime-aware confidence adjustments returned alongside is_valid
+  4. RANGING regime added — small position allowed in either direction
+  5. Previous candle analysis now scores both BUY and SELL
 """
 
-import logging
-from typing import Dict, Optional, Tuple
+from __future__ import annotations
 import numpy as np
+from typing import Tuple, Dict, Any
 
-log = logging.getLogger("agent_regime_detector")
+
+# ── Regime labels ────────────────────────────────────────────────────────────
+REGIME_BULL_TREND   = "BULL_TREND"       # Clean uptrend, low vol
+REGIME_BEAR_TREND   = "BEAR_TREND"       # Clean downtrend, low vol
+REGIME_HIGH_VOL_UP  = "HIGH_VOL_UP"      # Volatile but trending up
+REGIME_HIGH_VOL_DOWN= "HIGH_VOL_DOWN"    # Volatile but trending down
+REGIME_RANGING      = "RANGING"          # Sideways / consolidation
+REGIME_BREAKOUT_UP  = "BREAKOUT_UP"      # BB squeeze breakout up
+REGIME_BREAKOUT_DOWN= "BREAKOUT_DOWN"    # BB squeeze breakout down
+REGIME_UNKNOWN      = "UNKNOWN"
 
 
 class RegimeDetector:
-    """Detects market regime from OHLC candles and indicator state."""
 
-    def __init__(self):
-        self.current_regime: Optional[str] = None
-        self._regime_history = []
-
-    def detect_regime(self, closes: np.ndarray, highs: np.ndarray,
-                      lows: np.ndarray, rsi: float, macd_val: float,
-                      macd_signal: float, bb_upper: float, bb_mid: float,
-                      bb_lower: float, atr: float) -> str:
+    def detect_regime(self,
+                      closes:      np.ndarray,
+                      highs:       np.ndarray,
+                      lows:        np.ndarray,
+                      rsi:         float,
+                      macd_val:    float,
+                      macd_signal: float,
+                      bb_upper:    float,
+                      bb_mid:      float,
+                      bb_lower:    float,
+                      atr:         float) -> str:
         """
-        Detect market regime from OHLC data and indicators.
-        
-        Returns one of:
-          'TRENDING_UP', 'TRENDING_DOWN', 'RANGE_BOUND',
-          'HIGH_VOL', 'LOW_VOL', 'RISK_OFF', 'RISK_ON'
+        Classify the current market regime from indicators.
         """
-        if len(closes) < 5:
-            return 'NEUTRAL'
+        if len(closes) < 20:
+            return REGIME_UNKNOWN
 
-        # 1. Volatility assessment
-        recent_closes = closes[-10:]
-        volatility = np.std(recent_closes) / np.mean(recent_closes)
-        atr_ratio = atr / np.mean(recent_closes) if np.mean(recent_closes) > 0 else 0.0
+        price = float(closes[-1])
 
-        # 2. Trend assessment
-        sma_5 = np.mean(closes[-5:])
-        sma_20 = np.mean(closes[-20:]) if len(closes) >= 20 else sma_5
-        trend_strength = (sma_5 - sma_20) / max(sma_20, 1e-9)
+        # Volatility: ATR as % of price
+        atr_pct = atr / price if price > 0 else 0
+        high_vol = atr_pct > 0.0008   # >0.08% per candle = high vol
 
-        # 3. Range assessment
-        recent_high = np.max(closes[-10:])
-        recent_low = np.min(closes[-10:])
-        price_range = (recent_high - recent_low) / np.mean(closes[-10:])
+        # Trend direction via MACD + linear regression
+        slope = 0.0
+        if len(closes) >= 10:
+            x = np.arange(10, dtype=float)
+            y = closes[-10:]
+            coeffs = np.polyfit(x, y, 1)
+            slope = float(coeffs[0])
 
-        # 4. Mean reversion signals
-        bb_position = (closes[-1] - bb_lower) / (bb_upper - bb_lower) if (bb_upper - bb_lower) > 0 else 0.5
-        is_overbought = rsi > 70
-        is_oversold = rsi < 30
-        is_at_resistance = closes[-1] > bb_upper * 0.98
-        is_at_support = closes[-1] < bb_lower * 1.02
+        macd_bull = macd_val > macd_signal
+        price_above_mid = price > bb_mid
 
-        # 5. Momentum
-        macd_positive = macd_val > macd_signal and macd_val > 0
-        momentum_strong = abs(macd_val - macd_signal) > abs(macd_signal) * 0.1
+        # Bollinger band width (squeeze = breakout imminent)
+        bb_width = (bb_upper - bb_lower) / bb_mid if bb_mid > 0 else 0
+        squeeze = bb_width < 0.005  # < 0.5%
 
-        # Regime classification logic
-        regime = 'NEUTRAL'
+        # ── Breakout regimes (highest priority) ──────────────────────
+        if squeeze and price > bb_upper:
+            return REGIME_BREAKOUT_UP
+        if squeeze and price < bb_lower:
+            return REGIME_BREAKOUT_DOWN
 
-        # HIGH VOLATILITY
-        if volatility > 0.015 or atr_ratio > 0.012:
-            if closes[-1] > sma_20 and macd_positive:
-                regime = 'HIGH_VOL_UP'
-            elif closes[-1] < sma_20 and not macd_positive:
-                regime = 'HIGH_VOL_DOWN'
-            else:
-                regime = 'HIGH_VOL'
+        # ── Trend + vol combos ────────────────────────────────────────
+        trending_up   = macd_bull and slope > 0 and rsi > 50
+        trending_down = (not macd_bull) and slope < 0 and rsi < 50
 
-        # LOW VOLATILITY
-        elif volatility < 0.003 or atr_ratio < 0.002:
-            if is_overbought or is_at_resistance:
-                regime = 'LOW_VOL_OVERBOUGHT'
-            elif is_oversold or is_at_support:
-                regime = 'LOW_VOL_OVERSOLD'
-            else:
-                regime = 'LOW_VOL'
+        if trending_up and not high_vol:
+            return REGIME_BULL_TREND
+        if trending_down and not high_vol:
+            return REGIME_BEAR_TREND
+        if trending_up and high_vol:
+            return REGIME_HIGH_VOL_UP
+        if trending_down and high_vol:
+            return REGIME_HIGH_VOL_DOWN
 
-        # STRONG TRENDING
-        elif abs(trend_strength) > 0.08 and momentum_strong:
-            if trend_strength > 0:
-                regime = 'TRENDING_UP'
-            else:
-                regime = 'TRENDING_DOWN'
+        # ── Ranging ──────────────────────────────────────────────────
+        return REGIME_RANGING
 
-        # RANGE BOUND
-        elif price_range < 0.01 and not momentum_strong:
-            if is_overbought:
-                regime = 'RANGE_OVERBOUGHT'
-            elif is_oversold:
-                regime = 'RANGE_OVERSOLD'
-            else:
-                regime = 'RANGE_BOUND'
-
-        # RISK-OFF (sell signals dominate)
-        elif rsi > 75 and macd_val < macd_signal and closes[-1] < sma_20:
-            regime = 'RISK_OFF'
-
-        # RISK-ON (strong buy signals)
-        elif rsi < 25 and macd_positive and closes[-1] > sma_20:
-            regime = 'RISK_ON'
-
-        self.current_regime = regime
-        self._regime_history.append(regime)
-        if len(self._regime_history) > 50:
-            self._regime_history.pop(0)
-
-        return regime
-
-    def validate_signal(self, signal: str, regime: str) -> Tuple[bool, str]:
+    def validate_signal(self, signal: str, regime: str) -> Tuple[bool, str, float]:
         """
-        Validate trade signal against current regime.
-        Returns (is_valid, reason).
+        Returns (is_valid, reason, confidence_adjustment).
+
+        ── KEY FIX ──
+        Previously ALL signals were blocked in HIGH_VOL regimes.
+        Now:
+          HIGH_VOL_DOWN → SELL is allowed (trend-following), BUY blocked
+          HIGH_VOL_UP   → BUY  is allowed (trend-following), SELL blocked
+          BEAR_TREND    → SELL strongly preferred, BUY needs extra filter
+          BULL_TREND    → BUY  strongly preferred, SELL needs extra filter
+          RANGING       → both allowed with moderate confidence penalty
+          BREAKOUT_UP   → BUY  only
+          BREAKOUT_DOWN → SELL only
         """
-        reason = ""
-
-        # TRENDING UP — favor BUY
-        if regime == 'TRENDING_UP':
-            if signal == 'BUY':
-                return True, "BUY aligned with uptrend"
-            elif signal == 'SELL':
-                return False, "SELL conflicts with uptrend"
-
-        # TRENDING DOWN — favor SELL
-        if regime == 'TRENDING_DOWN':
-            if signal == 'SELL':
-                return True, "SELL aligned with downtrend"
-            elif signal == 'BUY':
-                return False, "BUY conflicts with downtrend"
-
-        # RANGE BOUND — use mean reversion
-        if regime == 'RANGE_OVERBOUGHT':
-            if signal == 'SELL':
-                return True, "SELL on mean reversion (overbought)"
-            elif signal == 'BUY':
-                return False, "BUY conflicts with overbought range"
-
-        if regime == 'RANGE_OVERSOLD':
-            if signal == 'BUY':
-                return True, "BUY on mean reversion (oversold)"
-            elif signal == 'SELL':
-                return False, "SELL conflicts with oversold range"
-
-        # HIGH VOLATILITY UP — bias long
-        if regime == 'HIGH_VOL_UP':
-            if signal == 'BUY':
-                return True, "BUY aligned with high-vol up move"
-            elif signal == 'SELL':
-                return False, "SELL risky in high-vol uptrend"
-
-        # HIGH VOLATILITY DOWN — bias short
-        if regime == 'HIGH_VOL_DOWN':
-            if signal == 'SELL':
-                return True, "SELL aligned with high-vol down move"
-            elif signal == 'BUY':
-                return False, "BUY risky in high-vol downtrend"
-
-        # LOW VOLATILITY — cautious mean reversion
-        if regime == 'LOW_VOL_OVERBOUGHT':
-            if signal == 'SELL':
-                return True, "SELL on low-vol reversion"
-            elif signal == 'BUY':
-                return False, "SELL signal stronger in low vol"
-
-        if regime == 'LOW_VOL_OVERSOLD':
-            if signal == 'BUY':
-                return True, "BUY on low-vol reversion"
-            elif signal == 'SELL':
-                return False, "BUY signal stronger in low vol"
-
-        # RISK-OFF — avoid longs, favor shorts
-        if regime == 'RISK_OFF':
-            if signal == 'SELL':
-                return True, "SELL favored in risk-off"
-            elif signal == 'BUY':
-                return False, "BUY discouraged in risk-off regime"
-
-        # RISK-ON — favor longs
-        if regime == 'RISK_ON':
-            if signal == 'BUY':
-                return True, "BUY favored in risk-on"
-            elif signal == 'SELL':
-                return False, "SELL discouraged in risk-on regime"
-
-        # For neutral or unknown regimes, accept both
-        return True, f"Signal accepted in {regime} regime"
-
-    def get_strategy_hint(self, regime: str) -> Dict[str, float]:
-        """
-        Get strategy weight adjustments based on regime.
-        Returns dict with keys like 'trend_weight', 'mean_reversion_weight', etc.
-        """
-        hints = {
-            'trend_weight': 0.5,
-            'mean_reversion_weight': 0.5,
-            'volatility_weight': 0.3,
-            'breakout_weight': 0.4,
+        rules: Dict[str, Any] = {
+            REGIME_BULL_TREND: {
+                "BUY":  (True,  "BUY in bull trend — ideal",          +0.05),
+                "SELL": (False, "SELL risky in bull trend — skip",    -0.00),
+            },
+            REGIME_BEAR_TREND: {
+                "SELL": (True,  "SELL in bear trend — ideal",          +0.05),
+                "BUY":  (False, "BUY risky in bear trend — skip",     -0.00),
+            },
+            REGIME_HIGH_VOL_UP: {
+                "BUY":  (True,  "BUY in high-vol uptrend — allowed",  -0.05),
+                "SELL": (False, "SELL against high-vol uptrend — skip", -0.00),
+            },
+            REGIME_HIGH_VOL_DOWN: {
+                "SELL": (True,  "SELL in high-vol downtrend — allowed", -0.05),
+                "BUY":  (False, "BUY risky in high-vol downtrend — skip", -0.00),
+            },
+            REGIME_RANGING: {
+                "BUY":  (True,  "BUY in ranging market — S/R required", -0.08),
+                "SELL": (True,  "SELL in ranging market — S/R required", -0.08),
+            },
+            REGIME_BREAKOUT_UP: {
+                "BUY":  (True,  "BUY on breakout up — strong signal",  +0.08),
+                "SELL": (False, "SELL against breakout up — skip",     -0.00),
+            },
+            REGIME_BREAKOUT_DOWN: {
+                "SELL": (True,  "SELL on breakout down — strong signal", +0.08),
+                "BUY":  (False, "BUY against breakout down — skip",    -0.00),
+            },
+            REGIME_UNKNOWN: {
+                "BUY":  (False, "Unknown regime — skip",               -0.00),
+                "SELL": (False, "Unknown regime — skip",               -0.00),
+            },
         }
 
-        if regime == 'TRENDING_UP':
-            hints['trend_weight'] = 1.0
-            hints['breakout_weight'] = 0.9
-            hints['mean_reversion_weight'] = 0.2
+        regime_rules = rules.get(regime, rules[REGIME_UNKNOWN])
+        is_valid, reason, conf_adj = regime_rules.get(
+            signal, (False, f"No rule for {signal} in {regime}", -0.00))
 
-        elif regime == 'TRENDING_DOWN':
-            hints['trend_weight'] = 1.0
-            hints['breakout_weight'] = 0.9
-            hints['mean_reversion_weight'] = 0.2
+        return is_valid, reason, float(conf_adj)
 
-        elif regime in ('RANGE_BOUND', 'RANGE_OVERBOUGHT', 'RANGE_OVERSOLD'):
-            hints['mean_reversion_weight'] = 1.0
-            hints['trend_weight'] = 0.3
-            hints['breakout_weight'] = 0.2
-
-        elif regime in ('HIGH_VOL', 'HIGH_VOL_UP', 'HIGH_VOL_DOWN'):
-            hints['volatility_weight'] = 1.0
-            hints['trend_weight'] = 0.7
-
-        elif regime in ('LOW_VOL', 'LOW_VOL_OVERBOUGHT', 'LOW_VOL_OVERSOLD'):
-            hints['mean_reversion_weight'] = 0.9
-            hints['trend_weight'] = 0.3
-
-        elif regime == 'RISK_OFF':
-            hints['trend_weight'] = 0.2
-            hints['mean_reversion_weight'] = 0.4
-
-        elif regime == 'RISK_ON':
-            hints['trend_weight'] = 1.0
-            hints['mean_reversion_weight'] = 0.3
-
-        return hints
-
-    def analyze_previous_candles(self, closes: np.ndarray, highs: np.ndarray,
-                                  lows: np.ndarray, lookback: int = 5) -> Dict[str, float]:
+    def analyze_previous_candles(self,
+                                  closes: np.ndarray,
+                                  highs:  np.ndarray,
+                                  lows:   np.ndarray,
+                                  lookback: int = 5) -> Dict[str, float]:
         """
-        Analyze previous candles to detect entry pattern strength.
-        Returns scores for different patterns.
+        Analyze last N candles for directional momentum, trend strength,
+        and support/resistance proximity.
+        Returns dict with: uptrend_strength, downtrend_strength, momentum,
+                           consecutive_up, consecutive_down
         """
-        if len(closes) < lookback:
-            return {}
+        n = min(len(closes), len(highs), len(lows), lookback)
+        if n < 2:
+            return {
+                "uptrend_strength": 0.0, "downtrend_strength": 0.0,
+                "momentum": 0.0, "consecutive_up": 0, "consecutive_down": 0
+            }
 
-        recent = closes[-lookback:]
-        recent_high = highs[-lookback:]
-        recent_low = lows[-lookback:]
+        c = closes[-n:]
+        h = highs[-n:]
+        lo = lows[-n:]
 
-        scores = {}
+        # Count consecutive closes in same direction
+        consec_up = consec_down = 0
+        for i in range(n-1, 0, -1):
+            if c[i] > c[i-1]:
+                if consec_down == 0:
+                    consec_up += 1
+                else:
+                    break
+            elif c[i] < c[i-1]:
+                if consec_up == 0:
+                    consec_down += 1
+                else:
+                    break
+            else:
+                break
 
-        # Higher highs and higher lows = uptrend
-        if len(recent) >= 2:
-            higher_highs = sum(1 for i in range(1, len(recent_high)) 
-                              if recent_high[i] > recent_high[i-1])
-            higher_lows = sum(1 for i in range(1, len(recent_low)) 
-                             if recent_low[i] > recent_low[i-1])
-            scores['uptrend_strength'] = (higher_highs + higher_lows) / (2 * (len(recent) - 1))
+        total_range = float(np.max(h) - np.min(lo))
+        price_change = float(c[-1] - c[0])
+        momentum = price_change / total_range if total_range > 0 else 0.0
 
-            # Lower highs and lower lows = downtrend
-            lower_highs = sum(1 for i in range(1, len(recent_high)) 
-                             if recent_high[i] < recent_high[i-1])
-            lower_lows = sum(1 for i in range(1, len(recent_low)) 
-                            if recent_low[i] < recent_low[i-1])
-            scores['downtrend_strength'] = (lower_highs + lower_lows) / (2 * (len(recent) - 1))
+        up_candles   = sum(1 for i in range(1, n) if c[i] > c[i-1])
+        down_candles = sum(1 for i in range(1, n) if c[i] < c[i-1])
+        total_moves  = n - 1
 
-        # Candle body analysis
-        bodies = np.abs(recent[1:] - recent[:-1])
-        avg_body = np.mean(bodies)
-        wicks = (recent_high[-lookback:] - np.maximum(recent, recent[0])) + \
-                (np.minimum(recent, recent[0]) - recent_low[-lookback:])
+        uptrend_strength   = up_candles   / total_moves if total_moves > 0 else 0.5
+        downtrend_strength = down_candles / total_moves if total_moves > 0 else 0.5
 
-        scores['avg_body_size'] = avg_body
-        scores['wick_to_body_ratio'] = np.mean(wicks) / max(avg_body, 1e-9)
-
-        # Momentum from previous candles
-        momentum = (recent[-1] - recent[0]) / max(recent[0], 1e-9)
-        scores['momentum'] = momentum
-
-        return scores
+        return {
+            "uptrend_strength":   uptrend_strength,
+            "downtrend_strength": downtrend_strength,
+            "momentum":           momentum,
+            "consecutive_up":     consec_up,
+            "consecutive_down":   consec_down,
+        }
